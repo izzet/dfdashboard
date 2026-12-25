@@ -24,6 +24,8 @@ export interface VizTheme {
   gapFill: string;
   gapActiveFill: string;
   gapStroke: string;
+  bottleneck: string; // "r,g,b"
+  dimLane: string;
   ttBg: string;
   ttBorder: string;
   ttName: string;
@@ -59,6 +61,8 @@ const DARK: VizTheme = {
   gapFill: "rgba(209,82,78,0.16)",
   gapActiveFill: "rgba(209,82,78,0.34)",
   gapStroke: "rgba(209,82,78,0.95)",
+  bottleneck: "240,98,160",
+  dimLane: "rgba(12,14,11,0.72)",
   ttBg: "#12140f",
   ttBorder: "#3a3d30",
   ttName: "#e6e2ce",
@@ -94,6 +98,8 @@ const LIGHT: VizTheme = {
   gapFill: "rgba(192,57,43,0.14)",
   gapActiveFill: "rgba(192,57,43,0.28)",
   gapStroke: "rgba(192,57,43,0.85)",
+  bottleneck: "190,24,93",
+  dimLane: "rgba(250,247,239,0.76)",
   ttBg: "#fffdf7",
   ttBorder: "#ddd6c8",
   ttName: "#2a2620",

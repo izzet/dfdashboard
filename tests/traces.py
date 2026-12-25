@@ -101,3 +101,22 @@ def multirun(
             event("end", start + run_us, 1, cat="dftracer", pid=pid, tid=pid * 10, num_events=3)
         )
     return write_trace(directory, records, name)
+
+
+def write_table(path: Any, name: str, rows: list[dict[str, Any]]) -> str:
+    """A dftracer-utils table, as a diagnosis tool writes one next to a run."""
+    kinds = {int: "int64", float: "float64"}
+    fields: list[dict[str, str]] = []
+    for key, value in rows[0].items():
+        field = {"name": key, "dtype": kinds.get(type(value), "object")}
+        if isinstance(value, list):
+            field |= {"elem": "list", "elem_dtype": "int64"}
+        fields.append(field)
+    head: dict[str, Any] = {"nrows": len(rows), "format": "dftu.table", "format_version": "1.0"}
+    head |= {"table": name, "index": [], "index_names": [], "fields": fields}
+    head |= {"meta": {"schema": "1"}}
+    base = {"cat": "dftu", "pid": 0, "tid": 0}
+    records = [{**base, "name": "dftu.table", "ts": 0, "ph": 4, "args": head}]
+    records += [{**base, "name": name, "ts": i, "ph": 3, "args": row} for i, row in enumerate(rows)]
+    os.makedirs(os.path.dirname(str(path)), exist_ok=True)
+    return write_trace(os.path.dirname(str(path)), records, os.path.basename(str(path)))

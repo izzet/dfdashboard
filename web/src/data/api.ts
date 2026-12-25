@@ -267,6 +267,30 @@ export function fetchVizBreaks(scope: string, signal?: AbortSignal): Promise<Viz
   return getJson<VizBreaks>(`/api/viz/breaks?${withScope(params, scope).toString()}`, signal);
 }
 
+export interface BottleneckRegion {
+  begin: number; // us from the start of the trace, like every other time here
+  end: number;
+  lost_us: number;
+  longest_us: number;
+  pids: number[];
+}
+
+export interface Bottleneck {
+  id: number;
+  rank: number;
+  title: string;
+  layer: string;
+  lost_us: number; // summed over processes: not elapsed time
+  share: number; // 0..1
+  why: string;
+  suggestion: string;
+  regions: BottleneckRegion[];
+}
+
+export function fetchBottlenecks(scope: string): Promise<{ bottlenecks: Bottleneck[] }> {
+  return getJson(`/api/viz/bottlenecks?${withScope(new URLSearchParams(), scope).toString()}`);
+}
+
 export async function fetchVizCounters(
   begin: number,
   end: number,

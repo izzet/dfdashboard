@@ -90,6 +90,7 @@ export function useRuns(deps: {
     const p = new URLSearchParams(location.search);
     if (id) p.set("run", id);
     else p.delete("run");
+    p.delete("bottleneck"); // an id means something else in another run
     setScope(id);
     location.search = p.toString();
   }

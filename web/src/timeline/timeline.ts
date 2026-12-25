@@ -36,6 +36,14 @@ export interface RunBand {
   end: number;
 }
 
+export interface BottleneckBand {
+  id: number;
+  region: number; // index into the bottleneck's regions
+  begin: number; // real us from the start of the trace
+  end: number;
+  pids: Set<string>;
+}
+
 // Two tints alternate so adjacent bands read as different runs even when they
 // touch on the axis.
 const RUN_TINTS = [
@@ -238,6 +246,9 @@ export class Timeline {
 
   private gaps: Gap[] = [];
   private runs: RunBand[] = [];
+  private bottlenecks: BottleneckBand[] = [];
+  private bnFocus: { id: number; region: number | null; pids: Set<string> } | null = null;
+  private bnReveal = false; // scroll to the focused lanes once they exist
   private showGaps = false;
   private hoveredGap: Gap | null = null;
   private selectedGap: Gap | null = null;
@@ -410,6 +421,12 @@ export class Timeline {
     return { begin: this.toReal(this.target.begin), end: this.toReal(this.target.end) };
   }
 
+  setViewport(v: Viewport): void {
+    this.target = { begin: this.toDisplay(v.begin), end: this.toDisplay(v.end) };
+    this.invalidate();
+    this.emitRange(false);
+  }
+
   // Live plot fraction [0,1] of a real timestamp (timelapse-aware, eased).
   // Used by overlays to place series in sync with the track slices per frame.
   frac(realTs: number): number {
@@ -554,6 +571,87 @@ export class Timeline {
       const lane = this.lanes[g.laneIdx];
       return { ...g, label: this.processLabels.get(lane.pid) ?? lane.key };
     });
+  }
+
+  // Real time of the plot's zero. Slices are drawn relative to it.
+  get origin(): number {
+    return this.timeOrigin;
+  }
+
+  setBottlenecks(bands: BottleneckBand[]): void {
+    this.bottlenecks = bands;
+    this.bnFocus = null;
+    this.invalidate();
+  }
+
+  // Bring one bottleneck (or one of its occurrences) forward, null for none.
+  focusBottleneck(focus: { id: number; region: number | null } | null): void {
+    const pids = new Set<string>();
+    for (const b of this.bottlenecks) {
+      if (focus && b.id === focus.id && (focus.region ?? b.region) === b.region)
+        for (const p of b.pids) pids.add(p);
+    }
+    this.bnFocus = focus && { ...focus, pids };
+    this.bnReveal = focus !== null;
+    this.revealBottleneck();
+    this.invalidate();
+  }
+
+  private revealBottleneck(): void {
+    const pids = this.bnFocus?.pids;
+    if (!this.bnReveal || !pids || this.lanes.length === 0) return;
+    this.bnReveal = false;
+    const hit = this.lanes.filter((l) => pids.has(l.pid));
+    const shown = hit.some(
+      (l) => l.y >= this.scrollY && l.y < this.scrollY + this.cssH - RULER_H - ROW_H,
+    );
+    if (hit.length && !shown) {
+      this.scrollY = hit[0].y;
+      this.clampScroll();
+    }
+  }
+
+  private forEachBottleneck(draw: (x0: number, x1: number, on: boolean, off: boolean) => void) {
+    const f = this.bnFocus;
+    for (const b of this.bottlenecks) {
+      const x0 = this.xOf(b.begin - this.timeOrigin);
+      const x1 = this.xOf(b.end - this.timeOrigin);
+      if (x1 < GUTTER || x0 > this.cssW) continue;
+      const on = f !== null && f.id === b.id && (f.region ?? b.region) === b.region;
+      draw(x0, Math.max(x0 + 1, x1), on, f !== null && !on);
+    }
+  }
+
+  // The tint goes behind the slices, so their colors and labels stay as they are.
+  private renderBottleneckFill(ctx: CanvasRenderingContext2D, top: number, bottom: number): void {
+    this.forEachBottleneck((x0, x1, on, off) => {
+      const left = Math.max(GUTTER, x0);
+      ctx.fillStyle = `rgba(${this.th.bottleneck},${on ? 0.3 : off ? 0.06 : 0.18})`;
+      ctx.fillRect(left, top, Math.min(this.cssW, x1) - left, bottom - top);
+    });
+  }
+
+  private renderBottleneckEdges(ctx: CanvasRenderingContext2D): void {
+    this.forEachBottleneck((x0, x1, on, off) => {
+      ctx.fillStyle = `rgba(${this.th.bottleneck},${on ? 1 : off ? 0.3 : 0.75})`;
+      const w = on ? 2 : 1;
+      for (const x of [Math.round(x0), Math.round(x1) - w])
+        if (x >= GUTTER) ctx.fillRect(x, 0, w, this.cssH);
+    });
+  }
+
+  // Lanes that take no part in the picked bottleneck step back.
+  private renderBottleneckDim(ctx: CanvasRenderingContext2D): void {
+    const f = this.bnFocus;
+    if (!f) return;
+    ctx.fillStyle = this.th.dimLane;
+    for (const lane of this.lanes) {
+      if (lane.kind === "host" || f.pids.has(lane.pid)) continue;
+      const y = RULER_H - this.scrollY + lane.y;
+      const top = Math.max(RULER_H, y);
+      const bottom = y + lane.rows * ROW_H;
+      if (bottom > top) ctx.fillRect(GUTTER, top, this.cssW - GUTTER, bottom - top);
+    }
   }
 
   // Zoom to a real-time range (timelapse-aware). focusRange works in display
@@ -994,6 +1092,7 @@ export class Timeline {
     this.recomputeMatches();
     this.computeGaps();
     this.clampScroll();
+    this.revealBottleneck();
     this.invalidate();
   }
 
@@ -2138,7 +2237,9 @@ export class Timeline {
     this.renderLaneCounters(ctx);
     this.renderNodeCounters(ctx);
     this.renderGridlines(ctx);
+    this.renderBottleneckFill(ctx, RULER_H, this.cssH);
     this.renderSlices(ctx);
+    this.renderBottleneckDim(ctx);
     this.renderNodeStripBadges(ctx);
     this.renderSpawnArrows(ctx);
     this.renderGaps(ctx);
@@ -2146,6 +2247,8 @@ export class Timeline {
     this.renderSelection(ctx);
     this.renderRuler(ctx);
     this.renderRuns(ctx);
+    this.renderBottleneckFill(ctx, 0, RULER_H);
+    this.renderBottleneckEdges(ctx);
     this.renderGutter(ctx);
     this.renderCrosshair(ctx);
 
@@ -2563,6 +2666,8 @@ export class Timeline {
       const bottom = Math.min(y + h, this.cssH);
       if (bottom <= RULER_H || top >= this.cssH) continue;
       const cy = clamp(y + ROW_H / 2, RULER_H + ROW_H / 2, this.cssH - 2);
+      const dim = this.bnFocus && lane.kind !== "host" && !this.bnFocus.pids.has(lane.pid);
+      ctx.globalAlpha = dim ? 0.35 : 1;
 
       if (lane.kind === "host") {
         ctx.fillStyle = this.th.groupBand;
@@ -2604,6 +2709,7 @@ export class Timeline {
 
       if (lane.kind !== "thread") this.renderLaneColumns(ctx, lane, cy);
     }
+    ctx.globalAlpha = 1;
   }
 
   private renderLaneColumns(ctx: CanvasRenderingContext2D, lane: Lane, cy: number): void {

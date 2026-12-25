@@ -23,8 +23,10 @@ import { LogConsole } from "./ui/LogConsole";
 import { StatusBar } from "./ui/StatusBar";
 
 import { PanelEmbed } from "./ui/PanelCards";
+import { BottleneckList, BottleneckStrip } from "./ui/Bottlenecks";
 import { RangeFilter } from "./ui/RangeFilter";
 import { DashGrid, createDashboard, type DashLayout, type DashState } from "./ui/dashgrid";
+import { useBottlenecks } from "./app/useBottlenecks";
 import { useRuns } from "./app/useRuns";
 import { ViewState } from "./app/viewstate";
 import {
@@ -287,6 +289,7 @@ export default function App() {
     loadOverview();
     loadLayers(true);
     void loadProcs();
+    void bottlenecks.load();
     return true;
   }
 
@@ -408,6 +411,16 @@ export default function App() {
   const [searchParams, setSearchParams] = useSearchParams();
   const view = (): TraceView | "analysis" =>
     (searchParams.view as TraceView | "analysis") || "overview";
+  const bottlenecks = useBottlenecks({
+    timeline: () => vs.timeline,
+    scope: runs.scope,
+    param: () => searchParams.bottleneck as string | undefined,
+    setParam: (id) => setSearchParams({ bottleneck: id }, { replace: true }),
+    // A diagnosed run opens on its bottlenecks unless the link names a view.
+    onFound: () => {
+      if (!searchParams.view) setSearchParams({ view: "timeline" }, { replace: true });
+    },
+  });
   const [editLayout, setEditLayout] = createSignal(false);
   const [showPicker, setShowPicker] = createSignal(false);
   // Named dashboards: server stores each by name; localStorage caches the open one.
@@ -767,6 +780,7 @@ export default function App() {
   // Ticks once per animated timeline frame so the counter overlay re-lays its
   // paths in lockstep with the tracks (smooth pan/zoom, not step-on-settle).
   const [frameTick, setFrameTick] = createSignal(0);
+  const plotOrigin = createMemo(() => (frameTick(), vs.timeline?.origin ?? 0));
 
   const [counterH, setCounterH] = createSignal(320);
   const startCounterResize = (e: MouseEvent) => {
@@ -1613,6 +1627,8 @@ export default function App() {
       setShowHelp(false);
     } else if (e.key === "Escape" && anScope()) {
       clearSelection();
+    } else if (e.key === "Escape" && !typing && view() === "timeline" && bottlenecks.picked()) {
+      bottlenecks.clear();
     }
   }
 
@@ -2783,7 +2799,19 @@ export default function App() {
                   theme={theme()}
                 />
               </div>
-              <div class="body" style={{ display: view() === "timeline" ? "flex" : "none" }}>
+              <div
+                class="body"
+                classList={{ "has-bottlenecks": bottlenecks.list().length > 0 }}
+                style={{ display: view() === "timeline" ? "flex" : "none" }}
+              >
+                <Show when={bottlenecks.list().length > 0}>
+                  <BottleneckList
+                    items={bottlenecks.list()}
+                    picked={bottlenecks.picked()}
+                    onPick={bottlenecks.pick}
+                    origin={plotOrigin()}
+                  />
+                </Show>
                 <div class="minimap-wrap">
                   <canvas ref={minimap} />
                 </div>
@@ -2809,6 +2837,15 @@ export default function App() {
                     class="tl-splitter"
                     title="drag to resize the counter panel"
                     onMouseDown={startCounterResize}
+                  />
+                </Show>
+                <Show when={bottlenecks.list().length > 0}>
+                  <BottleneckStrip
+                    items={bottlenecks.list()}
+                    picked={bottlenecks.picked()}
+                    onPick={bottlenecks.pick}
+                    gutter={GUTTER}
+                    frac={(t) => (frameTick(), vs.timeline?.frac(t - plotOrigin()) ?? 0)}
                   />
                 </Show>
                 <div class="canvas-wrap">

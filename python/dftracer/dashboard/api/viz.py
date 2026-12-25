@@ -14,6 +14,8 @@ from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import StreamingResponse
 
 from ..core.errors import INVALID_QUERY, ApiError
+from ..data.bottlenecks import BottlenecksPayload
+from ..data.bottlenecks import bottlenecks as read_bottlenecks
 from ..data.run_types import UntimedPayload
 from ..trace import TraceData
 from ..trace.counters import NodeCountersPayload, SeriesPayload, SplitPayload
@@ -171,6 +173,12 @@ async def proctree(trace: TraceData = Depends(get_trace)) -> dict[str, object]:
 @router.get("/viz/breaks", response_model=BreaksPayload)
 async def breaks(trace: TraceData = Depends(get_trace)) -> BreaksPayload:
     return await asyncio.to_thread(trace.breaks)
+
+
+@router.get("/viz/bottlenecks", response_model=BottlenecksPayload)
+async def bottlenecks(trace: TraceData = Depends(get_trace)) -> BottlenecksPayload:
+    """What a diagnosis tool found in this run; empty when it left no tables."""
+    return await _run(read_bottlenecks, trace)
 
 
 @router.get("/viz/histogram")

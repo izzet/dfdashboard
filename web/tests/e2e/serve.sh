@@ -32,6 +32,9 @@ mkdir -p "$ROOT"
   --event-gap-ms 40 \
   --split >/dev/null 2>&1 || true
 
+# Bottleneck tables for the first run; the second has none.
+"$PY" "$HERE/bottlenecks.py" "$ROOT"
+
 if [ -z "$SERVE" ]; then
   echo "dfdashboard-serve not found on PATH" >&2
   exit 1

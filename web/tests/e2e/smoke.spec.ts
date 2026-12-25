@@ -137,6 +137,58 @@ test("the window filter reaches the cards and the label follows", async ({ page 
     .toBeGreaterThan(5);
 });
 
+test("a bottleneck highlights, zooms to an occurrence and clears", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  const { runs } = await (await page.request.get("/api/runs")).json();
+  const [diagnosed, plain] = runs.map((r: { id: string }) => r.id).sort();
+  // It opens on the timeline by itself; the link names no view.
+  await page.goto(`/?run=${diagnosed}`);
+  const item = page.locator(".bn-main");
+  const occurrence = page.locator(".bn-occ");
+  const tabs = page.locator(".bn-tab");
+  await expect(item).toContainText("Reads wait");
+  await expect(item).toContainText("2 times · 1 process");
+  await expect(occurrence).toHaveCount(2);
+  await expect(tabs).toHaveCount(2);
+  const width = async () => (await tabs.first().boundingBox())?.width ?? 0;
+  await expect.poll(width).toBeGreaterThan(3);
+  const full = await width();
+
+  await item.click();
+  await expect(item).toHaveAttribute("aria-pressed", "true");
+  await expect(page).toHaveURL(/bottleneck=1/);
+  await expect(page.locator(".bn-tab.on")).toHaveCount(2);
+
+  // Zoomed, the band fills most of the plot; its tab has the same width.
+  await occurrence.first().click();
+  await expect(occurrence.first()).toHaveClass(/on/);
+  await expect.poll(width).toBeGreaterThan(full * 4);
+
+  // Esc clears the pick and goes back to where the reader was.
+  await page.keyboard.press("Escape");
+  await expect(item).toHaveAttribute("aria-pressed", "false");
+  await expect(page).not.toHaveURL(/bottleneck=/);
+  await expect.poll(async () => Math.abs((await width()) - full)).toBeLessThan(2);
+
+  // A link opens on the item; a view it names wins over the timeline.
+  await page.goto(`/?run=${diagnosed}&bottleneck=1`);
+  await expect(page).toHaveURL(/view=timeline/);
+  await expect(item).toHaveAttribute("aria-pressed", "true");
+  await item.click();
+  await expect(item).toHaveAttribute("aria-pressed", "false");
+  await page.goto(`/?run=${diagnosed}&view=overview&bottleneck=1`);
+  await expect(item).toHaveAttribute("aria-pressed", "true");
+  await expect(item).toBeHidden();
+
+  // A run without tables looks as it did before they existed.
+  const answered = page.waitForResponse(/\/api\/viz\/bottlenecks/);
+  await page.goto(`/?run=${plain}&view=timeline&bottleneck=1`);
+  expect(await (await answered).json()).toEqual({ bottlenecks: [] });
+  await expect(page.locator(".bn-panel, .bn-strip")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("both themes paint and the choice survives a reload", async ({ page }) => {
   // Headless Chromium prefers light, and with no stored choice the app follows
   // the OS, so a fresh page is light.
