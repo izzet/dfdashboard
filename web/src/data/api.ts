@@ -267,12 +267,10 @@ export function fetchVizBreaks(scope: string, signal?: AbortSignal): Promise<Viz
   return getJson<VizBreaks>(`/api/viz/breaks?${withScope(params, scope).toString()}`, signal);
 }
 
-export interface BottleneckRegion {
+export interface BottleneckWindow {
   begin: number; // us from the start of the trace, like every other time here
   end: number;
-  lost_us: number;
-  longest_us: number;
-  pids: number[];
+  lost: number; // 0..1 of this window, for the whole run
 }
 
 export interface Bottleneck {
@@ -280,11 +278,15 @@ export interface Bottleneck {
   rank: number;
   title: string;
   layer: string;
-  lost_us: number; // summed over processes: not elapsed time
-  share: number; // 0..1
+  pattern: "steady" | "bursts";
+  lost_us: number;
+  share: number; // 0..1 of `share_of`
+  share_of: string;
   why: string;
   suggestion: string;
-  regions: BottleneckRegion[];
+  windows: BottleneckWindow[];
+  processes: { host: string; pid: number; lost: number[] }[]; // one value per window
+  worst: BottleneckWindow[]; // neighbors merged, worst first
 }
 
 export function fetchBottlenecks(scope: string): Promise<{ bottlenecks: Bottleneck[] }> {

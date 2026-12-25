@@ -105,13 +105,15 @@ def multirun(
 
 def write_table(path: Any, name: str, rows: list[dict[str, Any]]) -> str:
     """A dftracer-utils table, as a diagnosis tool writes one next to a run."""
-    kinds = {int: "int64", float: "float64"}
     fields: list[dict[str, str]] = []
-    for key, value in rows[0].items():
-        field = {"name": key, "dtype": kinds.get(type(value), "object")}
-        if isinstance(value, list):
-            field |= {"elem": "list", "elem_dtype": "int64"}
-        fields.append(field)
+    for key in rows[0]:
+        values = [r[key] for r in rows]
+        kind = {int: "int64", float: "float64"}.get(
+            type(next((v for v in values if v is not None), None))
+        )
+        if None in values and kind == "int64":
+            kind = "Int64"  # the nullable one
+        fields.append({"name": key, "dtype": kind or "object"})
     head: dict[str, Any] = {"nrows": len(rows), "format": "dftu.table", "format_version": "1.0"}
     head |= {"table": name, "index": [], "index_names": [], "fields": fields}
     head |= {"meta": {"schema": "1"}}

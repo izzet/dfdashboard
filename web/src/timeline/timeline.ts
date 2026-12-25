@@ -1,3 +1,4 @@
+import type { Bottleneck } from "../data/api";
 import type { DensityBlock, ProcTreeNode, TraceEvent } from "../data/types";
 import { colorFor, contrastText, sliceKey } from "./color";
 import {
@@ -8,6 +9,7 @@ import {
   formatTime,
   niceStep,
 } from "./format";
+import { drawHeat, type HeatCell } from "./heat";
 import { buildTimeAxis, type TimeAxis } from "./timeaxis";
 import { vizTheme, type ThemeMode, type VizTheme } from "./theme";
 
@@ -36,14 +38,6 @@ export interface RunBand {
   end: number;
 }
 
-export interface BottleneckBand {
-  id: number;
-  region: number; // index into the bottleneck's regions
-  begin: number; // real us from the start of the trace
-  end: number;
-  pids: Set<string>;
-}
-
 // Two tints alternate so adjacent bands read as different runs even when they
 // touch on the axis.
 const RUN_TINTS = [
@@ -68,6 +62,7 @@ interface Lane {
   processFirst: boolean;
   soleThread: boolean;
   depth: number; // fork-hierarchy depth (0 = root)
+  heatRow?: boolean; // first row is kept for bottleneck heat, events go below
 }
 
 export interface Gap {
@@ -246,8 +241,9 @@ export class Timeline {
 
   private gaps: Gap[] = [];
   private runs: RunBand[] = [];
-  private bottlenecks: BottleneckBand[] = [];
-  private bnFocus: { id: number; region: number | null; pids: Set<string> } | null = null;
+  // Bottleneck id -> process -> how much it lost per time window.
+  private bottlenecks = new Map<number, Map<string, HeatCell[]>>();
+  private bnFocus: Map<string, HeatCell[]> | null = null;
   private bnReveal = false; // scroll to the focused lanes once they exist
   private showGaps = false;
   private hoveredGap: Gap | null = null;
@@ -578,30 +574,33 @@ export class Timeline {
     return this.timeOrigin;
   }
 
-  setBottlenecks(bands: BottleneckBand[]): void {
-    this.bottlenecks = bands;
+  setBottlenecks(items: Bottleneck[]): void {
+    this.bottlenecks = new Map();
     this.bnFocus = null;
-    this.invalidate();
+    for (const b of items) {
+      const byProc = new Map<string, HeatCell[]>();
+      for (const p of b.processes) {
+        const cells = b.windows.map((w, i) => ({ begin: w.begin, end: w.end, lost: p.lost[i] }));
+        byProc.set(`${p.host}/${p.pid}`, cells);
+        byProc.set(`unknown/${p.pid}`, cells); // until the process tree names hosts
+      }
+      this.bottlenecks.set(b.id, byProc);
+    }
+    this.layoutLanes();
   }
 
-  // Bring one bottleneck (or one of its occurrences) forward, null for none.
-  focusBottleneck(focus: { id: number; region: number | null } | null): void {
-    const pids = new Set<string>();
-    for (const b of this.bottlenecks) {
-      if (focus && b.id === focus.id && (focus.region ?? b.region) === b.region)
-        for (const p of b.pids) pids.add(p);
-    }
-    this.bnFocus = focus && { ...focus, pids };
-    this.bnReveal = focus !== null;
+  // Show how much each process lost to one bottleneck, null for none.
+  focusBottleneck(id: number | null): void {
+    this.bnFocus = (id !== null && this.bottlenecks.get(id)) || null;
+    this.bnReveal = this.bnFocus !== null;
     this.revealBottleneck();
     this.invalidate();
   }
 
   private revealBottleneck(): void {
-    const pids = this.bnFocus?.pids;
-    if (!this.bnReveal || !pids || this.lanes.length === 0) return;
+    if (!this.bnReveal || !this.bnFocus || this.lanes.length === 0) return;
     this.bnReveal = false;
-    const hit = this.lanes.filter((l) => pids.has(l.pid));
+    const hit = this.lanes.filter((l) => this.heatOf(l));
     const shown = hit.some(
       (l) => l.y >= this.scrollY && l.y < this.scrollY + this.cssH - RULER_H - ROW_H,
     );
@@ -611,47 +610,48 @@ export class Timeline {
     }
   }
 
-  private forEachBottleneck(draw: (x0: number, x1: number, on: boolean, off: boolean) => void) {
-    const f = this.bnFocus;
-    for (const b of this.bottlenecks) {
-      const x0 = this.xOf(b.begin - this.timeOrigin);
-      const x1 = this.xOf(b.end - this.timeOrigin);
-      if (x1 < GUTTER || x0 > this.cssW) continue;
-      const on = f !== null && f.id === b.id && (f.region ?? b.region) === b.region;
-      draw(x0, Math.max(x0 + 1, x1), on, f !== null && !on);
-    }
+  private heatOf(lane: Lane): HeatCell[] | undefined {
+    return lane.heatRow ? this.bnFocus?.get(`${lane.host}/${lane.pid}`) : undefined;
   }
 
-  // The tint goes behind the slices, so their colors and labels stay as they are.
-  private renderBottleneckFill(ctx: CanvasRenderingContext2D, top: number, bottom: number): void {
-    this.forEachBottleneck((x0, x1, on, off) => {
-      const left = Math.max(GUTTER, x0);
-      ctx.fillStyle = `rgba(${this.th.bottleneck},${on ? 0.3 : off ? 0.06 : 0.18})`;
-      ctx.fillRect(left, top, Math.min(this.cssW, x1) - left, bottom - top);
-    });
-  }
-
-  private renderBottleneckEdges(ctx: CanvasRenderingContext2D): void {
-    this.forEachBottleneck((x0, x1, on, off) => {
-      ctx.fillStyle = `rgba(${this.th.bottleneck},${on ? 1 : off ? 0.3 : 0.75})`;
-      const w = on ? 2 : 1;
-      for (const x of [Math.round(x0), Math.round(x1) - w])
-        if (x >= GUTTER) ctx.fillRect(x, 0, w, this.cssH);
-    });
-  }
-
-  // Lanes that take no part in the picked bottleneck step back.
-  private renderBottleneckDim(ctx: CanvasRenderingContext2D): void {
-    const f = this.bnFocus;
-    if (!f) return;
-    ctx.fillStyle = this.th.dimLane;
+  private renderBottleneckHeat(ctx: CanvasRenderingContext2D): void {
+    if (!this.bnFocus) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(GUTTER, RULER_H, this.cssW - GUTTER, this.cssH - RULER_H);
+    ctx.clip();
     for (const lane of this.lanes) {
-      if (lane.kind === "host" || f.pids.has(lane.pid)) continue;
+      const cells = this.heatOf(lane);
       const y = RULER_H - this.scrollY + lane.y;
-      const top = Math.max(RULER_H, y);
-      const bottom = y + lane.rows * ROW_H;
-      if (bottom > top) ctx.fillRect(GUTTER, top, this.cssW - GUTTER, bottom - top);
+      if (!cells || y + ROW_H < RULER_H || y > this.cssH) continue;
+      drawHeat(
+        ctx,
+        cells,
+        (t) => this.xOf(t - this.timeOrigin),
+        { minX: GUTTER, maxX: this.cssW, y: y + 2, h: ROW_H - 4 },
+        {
+          rgb: this.th.bottleneck,
+          onWeak: this.th.groupText,
+          onStrong: this.th.bottleneckInk,
+          gap: this.th.panelBg,
+        },
+      );
     }
+    ctx.restore();
+  }
+
+  // What the process strip under the cursor says, or null.
+  private heatTextAt(x: number, y: number): string | null {
+    if (!this.bnFocus || x < GUTTER || y < RULER_H) return null;
+    const row = y - RULER_H + this.scrollY;
+    const lane = this.lanes.find((l) => l.heatRow && row >= l.y && row < l.y + ROW_H);
+    const cells = lane && this.heatOf(lane);
+    if (!cells) return null;
+    const t = this.toReal(this.timeOf(x)) + this.timeOrigin;
+    const cell = cells.find((c) => t >= c.begin && t < c.end);
+    const from = cell && formatTime(cell.begin - this.timeOrigin);
+    const over = cell ? ` from ${from} to ${formatTime(cell.end - this.timeOrigin)}` : " here";
+    return `${lane.label} lost ${Math.round((cell?.lost ?? 0) * 100)}%${over}`;
   }
 
   // Zoom to a real-time range (timelapse-aware). focusRange works in display
@@ -949,6 +949,9 @@ export class Timeline {
     });
     this.hostPids = hostPids;
 
+    // Any bottleneck counts, so rows do not jump when another one is picked.
+    const heatRows = new Set([...this.bottlenecks.values()].flatMap((m) => [...m.keys()]));
+
     const lanes: Lane[] = [];
     const targetOf = new Map<string, number>(); // pid/tid -> lane index
     const collapsedH = (h: string) => this.collapsed.has("host:" + h);
@@ -1015,6 +1018,7 @@ export class Timeline {
           processFirst: true,
           soleThread: sole,
           depth: d,
+          heatRow: heatRows.has(`${host}/${pid}`),
         });
         if (collapsed) {
           routeAll(pid, pIdx);
@@ -1069,6 +1073,7 @@ export class Timeline {
         if (lane.flatten) s.depth = 0;
         else if (s.sdepth >= 0) s.depth = s.sdepth;
         else s.depth = open.length;
+        if (lane.heatRow) s.depth += 1;
         if (!s.density && !lane.flatten && s.sdepth < 0) open.push(s.ts + Math.max(s.dur, 0));
         lane.rows = Math.max(lane.rows, s.depth + 1);
         slices.push(s);
@@ -1356,6 +1361,7 @@ export class Timeline {
       const n = strip.comps[0]?.counts?.[strip.i] ?? 0;
       stripText = `${this.nodeStripLabel ?? ""}  ${parts.join(" · ")}${n > 1 ? ` · avg of ${n}` : ""}`;
     }
+    stripText ??= hit ? null : this.heatTextAt(x, y);
     this.cb.onNodeStripHover?.(stripText, e.clientX, e.clientY);
   };
 
@@ -2237,9 +2243,8 @@ export class Timeline {
     this.renderLaneCounters(ctx);
     this.renderNodeCounters(ctx);
     this.renderGridlines(ctx);
-    this.renderBottleneckFill(ctx, RULER_H, this.cssH);
+    this.renderBottleneckHeat(ctx);
     this.renderSlices(ctx);
-    this.renderBottleneckDim(ctx);
     this.renderNodeStripBadges(ctx);
     this.renderSpawnArrows(ctx);
     this.renderGaps(ctx);
@@ -2247,8 +2252,6 @@ export class Timeline {
     this.renderSelection(ctx);
     this.renderRuler(ctx);
     this.renderRuns(ctx);
-    this.renderBottleneckFill(ctx, 0, RULER_H);
-    this.renderBottleneckEdges(ctx);
     this.renderGutter(ctx);
     this.renderCrosshair(ctx);
 
@@ -2666,8 +2669,6 @@ export class Timeline {
       const bottom = Math.min(y + h, this.cssH);
       if (bottom <= RULER_H || top >= this.cssH) continue;
       const cy = clamp(y + ROW_H / 2, RULER_H + ROW_H / 2, this.cssH - 2);
-      const dim = this.bnFocus && lane.kind !== "host" && !this.bnFocus.pids.has(lane.pid);
-      ctx.globalAlpha = dim ? 0.35 : 1;
 
       if (lane.kind === "host") {
         ctx.fillStyle = this.th.groupBand;
@@ -2709,7 +2710,6 @@ export class Timeline {
 
       if (lane.kind !== "thread") this.renderLaneColumns(ctx, lane, cy);
     }
-    ctx.globalAlpha = 1;
   }
 
   private renderLaneColumns(ctx: CanvasRenderingContext2D, lane: Lane, cy: number): void {

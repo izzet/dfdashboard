@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 // The document theme follows localStorage, and a fresh context has none, so the
 // dark cases set it before the first paint.
@@ -137,49 +137,103 @@ test("the window filter reaches the cards and the label follows", async ({ page 
     .toBeGreaterThan(5);
 });
 
-test("a bottleneck highlights, zooms to an occurrence and clears", async ({ page }) => {
+// Which plot columns have the bottleneck pink, in the top strip and in the lane
+// of the one process that loses exactly what the run loses.
+async function pinkColumns(page: Page): Promise<{ strip: string; lane: string }> {
+  return page.evaluate(() => {
+    const read = (c: HTMLCanvasElement, x0: number, y: number) => {
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.floor((c.width - x0 * dpr) / dpr);
+      if (w <= 0) return ""; // not laid out yet
+      const d = c.getContext("2d")!.getImageData(x0 * dpr, y * dpr, w * dpr, 1).data;
+      let out = "";
+      for (let i = 0; i < d.length; i += 4 * dpr) {
+        out += d[i] - d[i + 1] > 40 && d[i + 2] - d[i + 1] > 15 ? "#" : ".";
+      }
+      return out;
+    };
+    const strip = document.querySelector<HTMLCanvasElement>(".bn-strip canvas")!;
+    const main = document.querySelector<HTMLCanvasElement>(".canvas-wrap canvas")!;
+    const row = [...document.querySelectorAll(".bn-row")].findIndex((r) =>
+      r.classList.contains("on"),
+    );
+    const gutter = main.clientWidth - strip.clientWidth;
+    // ruler 46, host row 18 + gap 6, then the first process: near its top edge,
+    // above the text a wide cell carries.
+    return { strip: read(strip, 0, row * 22 + 4), lane: read(main, gutter, 46 + 24 + 3) };
+  });
+}
+
+test("bottlenecks: pick one, zoom to its worst moment, and clear", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   const { runs } = await (await page.request.get("/api/runs")).json();
   const [diagnosed, plain] = runs.map((r: { id: string }) => r.id).sort();
-  // It opens on the timeline by itself; the link names no view.
+  // It opens on the timeline with the worst one picked; the link names neither.
   await page.goto(`/?run=${diagnosed}`);
-  const item = page.locator(".bn-main");
-  const occurrence = page.locator(".bn-occ");
-  const tabs = page.locator(".bn-tab");
-  await expect(item).toContainText("Reads wait");
-  await expect(item).toContainText("2 times · 1 process");
-  await expect(occurrence).toHaveCount(2);
-  await expect(tabs).toHaveCount(2);
-  const width = async () => (await tabs.first().boundingBox())?.width ?? 0;
-  await expect.poll(width).toBeGreaterThan(3);
-  const full = await width();
+  const items = page.locator(".bn-main");
+  const rows = page.locator(".bn-row");
+  const moments = page.locator(".bn-moment");
+  await expect(items).toHaveCount(2);
+  await expect(items.first()).toContainText("62% of the run");
+  await expect(items.first()).toContainText("Steady, all through the run");
+  await expect(rows.first()).toHaveAttribute("aria-pressed", "true");
+  await expect(items.nth(1)).toHaveAttribute("aria-pressed", "false");
 
-  await item.click();
-  await expect(item).toHaveAttribute("aria-pressed", "true");
-  await expect(page).toHaveURL(/bottleneck=1/);
-  await expect(page.locator(".bn-tab.on")).toHaveCount(2);
+  // The strip and the lane share one axis, before and after every zoom and pan.
+  const count = (s: string) => s.split("#").length - 1;
+  const aligned = async () => {
+    const { strip, lane } = await pinkColumns(page);
+    return count(strip) > 5 && strip === lane;
+  };
+  await expect.poll(aligned).toBe(true);
 
-  // Zoomed, the band fills most of the plot; its tab has the same width.
-  await occurrence.first().click();
-  await expect(occurrence.first()).toHaveClass(/on/);
-  await expect.poll(width).toBeGreaterThan(full * 4);
+  // A row in the strip picks too, and only the picked one is open.
+  await rows.nth(1).click();
+  await expect(items.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await expect(items.first()).toHaveAttribute("aria-pressed", "false");
+  await expect(page).toHaveURL(/bottleneck=2/);
+  await expect(moments).toHaveCount(2);
+  await expect(moments.first()).toContainText("100% lost");
+  await expect.poll(aligned).toBe(true);
+  const full = count((await pinkColumns(page)).strip);
 
-  // Esc clears the pick and goes back to where the reader was.
+  await moments.nth(1).click();
+  await expect(moments.nth(1)).toHaveClass(/on/);
+  await expect.poll(async () => count((await pinkColumns(page)).strip)).toBeGreaterThan(full + 20);
+  await expect.poll(aligned).toBe(true);
+  const plot = (await page.locator(".bn-strip canvas").boundingBox())!;
+  const middle = plot.x + plot.width / 2;
+  await page.mouse.move(middle, plot.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(middle + 90, plot.y + 200, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(aligned).toBe(true);
+
+  // Hovering names every bottleneck at that time.
+  await page.mouse.move(middle, plot.y + 8);
+  await expect(page.locator(".bn-tip")).toContainText("Reads wait");
+  await expect(page.locator(".bn-tip")).toContainText("Checkpoints stall");
+
+  // Esc clears; the lanes and both rows go quiet.
   await page.keyboard.press("Escape");
-  await expect(item).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".bn-main[aria-pressed=true]")).toHaveCount(0);
   await expect(page).not.toHaveURL(/bottleneck=/);
-  await expect.poll(async () => Math.abs((await width()) - full)).toBeLessThan(2);
+  await expect.poll(async () => count((await pinkColumns(page)).lane)).toBe(0);
 
-  // A link opens on the item; a view it names wins over the timeline.
-  await page.goto(`/?run=${diagnosed}&bottleneck=1`);
+  // A link opens on its item; a view it names wins over the timeline.
+  await page.goto(`/?run=${diagnosed}&bottleneck=2`);
   await expect(page).toHaveURL(/view=timeline/);
-  await expect(item).toHaveAttribute("aria-pressed", "true");
-  await item.click();
-  await expect(item).toHaveAttribute("aria-pressed", "false");
-  await page.goto(`/?run=${diagnosed}&view=overview&bottleneck=1`);
-  await expect(item).toHaveAttribute("aria-pressed", "true");
-  await expect(item).toBeHidden();
+  await expect(items.nth(1)).toHaveAttribute("aria-pressed", "true");
+  // Not moved since the zoom, so clearing goes back to where the reader was.
+  await expect.poll(async () => count((await pinkColumns(page)).strip)).toBe(full);
+  await moments.first().click();
+  await expect.poll(async () => count((await pinkColumns(page)).strip)).not.toBe(full);
+  await items.nth(1).click();
+  await expect.poll(async () => count((await pinkColumns(page)).strip)).toBe(full);
+  await page.goto(`/?run=${diagnosed}&view=overview&bottleneck=2`);
+  await expect(items.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await expect(items.nth(1)).toBeHidden();
 
   // A run without tables looks as it did before they existed.
   const answered = page.waitForResponse(/\/api\/viz\/bottlenecks/);

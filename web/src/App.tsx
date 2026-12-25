@@ -2845,7 +2845,10 @@ export default function App() {
                     picked={bottlenecks.picked()}
                     onPick={bottlenecks.pick}
                     gutter={GUTTER}
-                    frac={(t) => (frameTick(), vs.timeline?.frac(t - plotOrigin()) ?? 0)}
+                    origin={plotOrigin()}
+                    tick={frameTick}
+                    frac={(t) => vs.timeline?.frac(t) ?? 0}
+                    realAtFrac={(f) => vs.timeline?.realAtFrac(f) ?? 0}
                   />
                 </Show>
                 <div class="canvas-wrap">

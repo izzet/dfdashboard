@@ -8,15 +8,6 @@ export function formatTime(us: number): string {
   return `${(us / 1_000_000).toFixed(a < 10_000_000 ? 3 : 2)}s`;
 }
 
-// "7 min 25 s" - for sums a reader compares with a clock, not with a tick.
-export function formatSeconds(us: number): string {
-  const s = Math.round(us / 1_000_000);
-  if (s < 60) return formatTime(us);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  return h ? `${h} h ${m} min` : `${m} min ${s % 60} s`;
-}
-
 // Ruler tick label: like formatTime, but with enough fractional digits that
 // ticks spaced `step` us apart stay distinct, so a zoomed-in axis reads in
 // ms/us granularity instead of every tick rounding to the same second.

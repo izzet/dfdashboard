@@ -5,13 +5,14 @@ import type { Timeline } from "../timeline/timeline";
 
 export interface BottleneckPick {
   id: number;
-  region: number | null; // null: every occurrence
+  moment: number | null; // index into its worst moments; null: the whole run
 }
 
 /** The bottlenecks found in the open run and which one the reader picked.
  *
  * One owner for `?bottleneck=`: the link picks an item once the tables load,
- * and every later pick is mirrored back to it.
+ * the worst one is picked without a link, and every later pick is mirrored
+ * back to the link.
  */
 export function useBottlenecks(deps: {
   timeline: () => Timeline | undefined;
@@ -22,8 +23,8 @@ export function useBottlenecks(deps: {
 }) {
   const [list, setList] = createSignal<Bottleneck[]>([]);
   const [picked, setPicked] = createSignal<BottleneckPick | null>(null);
-  // Where the reader was before an occurrence was zoomed to, and where that
-  // zoom landed: going back is only right while they have not moved since.
+  // Where the reader was before a moment was zoomed to, and where that zoom
+  // landed: going back is only right while they have not moved since.
   let before: { begin: number; end: number } | null = null;
   let zoomed: { begin: number; end: number } | null = null;
 
@@ -31,47 +32,40 @@ export function useBottlenecks(deps: {
     const r = await fetchBottlenecks(deps.scope()).catch(() => null);
     const found = r?.bottlenecks ?? [];
     setList(found);
-    deps.timeline()?.setBottlenecks(
-      found.flatMap((b) =>
-        b.regions.map((g, region) => ({
-          id: b.id,
-          region,
-          begin: g.begin,
-          end: g.end,
-          pids: new Set(g.pids.map(String)),
-        })),
-      ),
-    );
     setPicked(null);
-    if (found.length) deps.onFound();
-    const linked = found.find((b) => String(b.id) === deps.param());
-    if (linked) show({ id: linked.id, region: null });
+    deps.timeline()?.setBottlenecks(found);
+    if (!found.length) return;
+    deps.onFound();
+    const first = found.find((b) => String(b.id) === deps.param()) ?? found[0];
+    show({ id: first.id, moment: null });
   }
 
   function show(next: BottleneckPick | null): void {
     const tl = deps.timeline();
     const now = tl?.getViewport() ?? null;
     const moved = !zoomed || now?.begin !== zoomed.begin || now?.end !== zoomed.end;
-    const region =
-      next && next.region !== null
-        ? list().find((b) => b.id === next.id)?.regions[next.region]
+    const moment =
+      next && next.moment !== null
+        ? list().find((b) => b.id === next.id)?.worst[next.moment]
         : undefined;
-    if (tl && region) {
+    if (tl && moment) {
       if (moved) before = now;
-      tl.focusRealRange(region.begin - tl.origin, region.end - tl.origin);
+      // Several windows on each side show what normal looks like.
+      const around = moment.end - moment.begin;
+      tl.focusRealRange(moment.begin - around - tl.origin, moment.end + around - tl.origin);
       zoomed = tl.getViewport();
     } else {
       if (tl && before && !moved) tl.setViewport(before);
       before = zoomed = null;
     }
     setPicked(next);
-    tl?.focusBottleneck(next);
+    tl?.focusBottleneck(next?.id ?? null);
   }
 
-  /** Pick an item (region null) or an occurrence; the same pick again clears. */
-  function pick(id: number, region: number | null): void {
+  /** Pick a bottleneck (moment null) or a moment; the same pick again clears. */
+  function pick(id: number, moment: number | null): void {
     const cur = picked();
-    const next = cur?.id === id && cur.region === region ? null : { id, region };
+    const next = cur?.id === id && cur.moment === moment ? null : { id, moment };
     show(next);
     deps.setParam(next ? String(id) : null);
   }
