@@ -1,12 +1,20 @@
 import { createSignal } from "solid-js";
 
-import { fetchBottlenecks, type Bottleneck } from "../data/api";
+import {
+  fetchBottlenecks,
+  fetchBottleneckStrips,
+  type Bottleneck,
+  type BottleneckStrips,
+} from "../data/api";
 import type { Timeline } from "../timeline/timeline";
 
 export interface BottleneckPick {
   id: number;
   moment: number | null; // index into its worst moments; null: the whole run
 }
+
+// Fetch again once a bucket covers more than this many pixels.
+const MAX_BUCKET_PX = 1.5;
 
 /** The bottlenecks found in the open run and which one the reader picked.
  *
@@ -23,6 +31,10 @@ export function useBottlenecks(deps: {
 }) {
   const [list, setList] = createSignal<Bottleneck[]>([]);
   const [picked, setPicked] = createSignal<BottleneckPick | null>(null);
+  const [strips, setStrips] = createSignal<BottleneckStrips | null>(null);
+  // What the newest strip request covers, answered or not.
+  let asked: { begin: number; end: number; bucketUs: number; picked: number | null } | null = null;
+  let request: AbortController | null = null;
   // Where the reader was before a moment was zoomed to, and where that zoom
   // landed: going back is only right while they have not moved since.
   let before: { begin: number; end: number } | null = null;
@@ -33,11 +45,58 @@ export function useBottlenecks(deps: {
     const found = r?.bottlenecks ?? [];
     setList(found);
     setPicked(null);
+    request?.abort();
+    asked = null;
+    setStrips(null);
     deps.timeline()?.setBottlenecks(found);
     if (!found.length) return;
     deps.onFound();
     const first = found.find((b) => String(b.id) === deps.param()) ?? found[0];
     show({ id: first.id, moment: null });
+  }
+
+  /** Load the strips for what is on screen, unless the last ones still do. */
+  function loadStrips(): void {
+    const tl = deps.timeline();
+    if (!tl || !list().length) return;
+    const view = tl.getViewport();
+    const begin = view.begin + tl.origin;
+    const end = view.end + tl.origin;
+    const span = end - begin;
+    if (!(span > 0)) return;
+    const pixel = span / tl.plotPixels();
+    const id = picked()?.id ?? null;
+    if (
+      asked &&
+      (id === null || asked.picked === id) &&
+      begin >= asked.begin &&
+      end <= asked.end &&
+      (asked.bucketUs <= 1 || asked.bucketUs <= pixel * MAX_BUCKET_PX)
+    )
+      return;
+    // Half a screen more on each side, so a short pan has its strips already.
+    const want = { begin: begin - span / 2, end: end + span / 2, picked: id };
+    const mine = { ...want, bucketUs: pixel };
+    asked = mine;
+    request?.abort();
+    request = new AbortController();
+    fetchBottleneckStrips(
+      { ...want, buckets: Math.min(2 * tl.plotPixels(), 16384) },
+      deps.scope(),
+      request.signal,
+    )
+      .then((r) => {
+        if (asked !== mine) return;
+        setStrips(r);
+        const heat = (lost: number[]) => ({ ...r, bucketUs: r.bucket_us, lost });
+        deps.timeline()?.setBottleneckHeat(
+          r.picked,
+          r.processes.map((p) => ({ host: p.host, pid: p.pid, heat: heat(p.lost) })),
+        );
+      })
+      .catch(() => {
+        if (asked === mine) asked = null; // the next move tries again
+      });
   }
 
   function show(next: BottleneckPick | null): void {
@@ -60,6 +119,7 @@ export function useBottlenecks(deps: {
     }
     setPicked(next);
     tl?.focusBottleneck(next?.id ?? null);
+    loadStrips();
   }
 
   /** Pick a bottleneck (moment null) or a moment; the same pick again clears. */
@@ -75,5 +135,5 @@ export function useBottlenecks(deps: {
     deps.setParam(null);
   }
 
-  return { list, picked, load, pick, clear };
+  return { list, picked, strips, load, loadStrips, pick, clear };
 }

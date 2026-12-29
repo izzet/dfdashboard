@@ -25,7 +25,6 @@ export interface VizTheme {
   gapActiveFill: string;
   gapStroke: string;
   bottleneck: string; // "r,g,b"
-  bottleneckInk: string; // text on a strong bottleneck color
   ttBg: string;
   ttBorder: string;
   ttName: string;
@@ -62,7 +61,6 @@ const DARK: VizTheme = {
   gapActiveFill: "rgba(209,82,78,0.34)",
   gapStroke: "rgba(209,82,78,0.95)",
   bottleneck: "240,98,160",
-  bottleneckInk: "#1d0610",
   ttBg: "#12140f",
   ttBorder: "#3a3d30",
   ttName: "#e6e2ce",
@@ -99,7 +97,6 @@ const LIGHT: VizTheme = {
   gapActiveFill: "rgba(192,57,43,0.28)",
   gapStroke: "rgba(192,57,43,0.85)",
   bottleneck: "190,24,93",
-  bottleneckInk: "#ffffff",
   ttBg: "#fffdf7",
   ttBorder: "#ddd6c8",
   ttName: "#2a2620",

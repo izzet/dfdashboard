@@ -278,19 +278,44 @@ export interface Bottleneck {
   rank: number;
   title: string;
   layer: string;
+  combine: "any" | "mean"; // any: one waiting process holds up all of them
   pattern: "steady" | "bursts";
   lost_us: number;
   share: number; // 0..1 of `share_of`
   share_of: string;
   why: string;
   suggestion: string;
-  windows: BottleneckWindow[];
-  processes: { host: string; pid: number; lost: number[] }[]; // one value per window
+  processes: { host: string; pid: number }[]; // the ones that ever wait
   worst: BottleneckWindow[]; // neighbors merged, worst first
 }
 
 export function fetchBottlenecks(scope: string): Promise<{ bottlenecks: Bottleneck[] }> {
   return getJson(`/api/viz/bottlenecks?${withScope(new URLSearchParams(), scope).toString()}`);
+}
+
+/** When the time was lost, 0..1 per bucket, for one window. */
+export interface BottleneckStrips {
+  begin: number;
+  end: number;
+  first: number; // where bucket 0 starts; it is cut to `begin`
+  bucket_us: number;
+  runs: { id: number; lost: number[] }[]; // every bottleneck
+  picked: number | null;
+  processes: { host: string; pid: number; lost: number[] }[]; // of the picked one
+}
+
+export function fetchBottleneckStrips(
+  window: { begin: number; end: number; buckets: number; picked: number | null },
+  scope: string,
+  signal: AbortSignal,
+): Promise<BottleneckStrips> {
+  const params = new URLSearchParams({
+    begin: String(Math.floor(window.begin)),
+    end: String(Math.ceil(window.end)),
+    buckets: String(window.buckets),
+  });
+  if (window.picked !== null) params.set("picked", String(window.picked));
+  return getJson(`/api/viz/bottlenecks/strips?${withScope(params, scope).toString()}`, signal);
 }
 
 export async function fetchVizCounters(

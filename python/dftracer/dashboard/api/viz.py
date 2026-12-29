@@ -14,8 +14,9 @@ from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import StreamingResponse
 
 from ..core.errors import INVALID_QUERY, ApiError
-from ..data.bottlenecks import BottlenecksPayload
+from ..data.bottlenecks import BottlenecksPayload, StripsPayload
 from ..data.bottlenecks import bottlenecks as read_bottlenecks
+from ..data.bottlenecks import strips as read_strips
 from ..data.run_types import UntimedPayload
 from ..trace import TraceData
 from ..trace.counters import NodeCountersPayload, SeriesPayload, SplitPayload
@@ -177,8 +178,20 @@ async def breaks(trace: TraceData = Depends(get_trace)) -> BreaksPayload:
 
 @router.get("/viz/bottlenecks", response_model=BottlenecksPayload)
 async def bottlenecks(trace: TraceData = Depends(get_trace)) -> BottlenecksPayload:
-    """What a diagnosis tool found in this run; empty when it left no tables."""
+    """What a diagnosis tool found in this run; empty when it left no table."""
     return await _run(read_bottlenecks, trace)
+
+
+@router.get("/viz/bottlenecks/strips", response_model=StripsPayload)
+async def bottleneck_strips(
+    begin: float,
+    end: float,
+    buckets: int = Query(1200, ge=1, le=16384),
+    picked: Optional[int] = None,
+    trace: TraceData = Depends(get_trace),
+) -> StripsPayload:
+    """When the time was lost, computed from the trace for this window."""
+    return await _run(read_strips, trace, begin, end, buckets, picked)
 
 
 @router.get("/viz/histogram")

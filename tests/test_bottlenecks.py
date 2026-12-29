@@ -1,4 +1,4 @@
-"""The bottleneck tables next to a run: present, missing and unusable."""
+"""The bottleneck table next to a run, and the strips read from its trace."""
 
 import logging
 import os
@@ -13,86 +13,145 @@ from dftracer.dashboard.data.bottlenecks import Window, worst_moments  # noqa: E
 from dftracer.dashboard.server import create_app  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-START = 1_000_000  # where posix() puts the first event
+START = 1_000_000  # where the trace begins
+RUN = 1000  # how long the run is
+HASH = "abc123"
+
+# Who waits when. Process 2 waits across the start of process 1's second wait.
+WAITS = {1: [(100, 100), (500, 200)], 2: [(400, 200)]}
 
 
-def _bottleneck(id: int, rank: int) -> dict:
-    return {
+def _wait(pid: int, at: int, dur: int, name: str = "wait") -> dict:
+    return posix(1, pid=pid, start=START + at, dur=dur, name=name, hhash=HASH)[0]
+
+
+def _row(id: int = 1, rank: int = 1, **changes) -> dict:
+    row = {
         "id": id,
         "rank": rank,
         "title": f"problem {id}",
         "layer": "fetch_data",
-        "pattern": "steady",
-        "lost_us": 500,
-        "share": 0.5,
+        "filter": 'name == "wait"',
+        "combine": "any",
+        "processes": 2,
+        "start_us": START,
+        "end_us": START + RUN,
+        "lost_us": 400,
+        "share": 0.4,
         "share_of": "the run",
+        "pattern": "bursts",
+        "cause": None,
+        "slope": None,
         "why": "because",
         "suggestion": "do this",
     }
+    return {**row, **changes}
 
 
-def _region(bottleneck: int, start: int, lost: int, pid: int | None = None) -> dict:
-    return {
-        "bottleneck": bottleneck,
-        "start_us": START + start,
-        "end_us": START + start + 100,
-        "host": None if pid is None else "n1",
-        "pid": pid,
-        "lost_us": lost,
-    }
-
-
-def _tables(run, bottlenecks=None, regions=None) -> None:
-    write_table(
-        run / ".dftracer" / "bottlenecks.pfw.gz",
-        "bottlenecks",
-        bottlenecks or [_bottleneck(7, 2), _bottleneck(3, 1)],
-    )
-    write_table(
-        run / ".dftracer" / "regions.pfw.gz",
-        "regions",
-        regions
-        or [
-            _region(3, 200, 90),
-            _region(3, 200, 80, pid=1),
-            _region(3, 100, 40, pid=2),
-            _region(3, 100, 30),
-            _region(7, 0, 10),
-        ],
-    )
-
-
-def _get(run, index, **params) -> list[dict]:
-    with TestClient(create_app(Settings(trace_paths=[str(run)], index_dir=str(index)))) as c:
-        assert c.get("/api/info").json()["num_events"] == 5  # the dashboard itself works
-        r = c.get("/api/viz/bottlenecks", params=params)
-        assert r.status_code == 200
-        return r.json()["bottlenecks"]
+def _table(run, *rows: dict) -> None:
+    write_table(run / ".dftracer" / "bottlenecks.pfw.gz", "bottlenecks", list(rows) or [_row()])
 
 
 @pytest.fixture
 def run(tmp_path):
+    """Two processes on one host, each with its own trace file."""
     folder = tmp_path / "run"
     folder.mkdir()
-    write_trace(folder, posix(5))
+    host = {"name": "HH", "ph": "M", "pid": 1, "tid": 1, "ts": START}
+    host |= {"cat": "dftracer", "args": {"name": "n1", "value": HASH}}
+    for pid, waits in WAITS.items():
+        events = [_wait(pid, 0, RUN, name="app"), *(_wait(pid, *w) for w in waits)]
+        write_trace(folder, [host, *events], f"p{pid}.pfw.gz")
     return folder
 
 
-def test_items_are_ranked_and_the_whole_run_is_not_an_average(run, tmp_path):
-    _tables(run)
-    items = _get(run, tmp_path / "idx")
+@pytest.fixture
+def client(run, tmp_path):
+    settings = Settings(trace_paths=[str(run)], index_dir=str(tmp_path / "idx"))
+    with TestClient(create_app(settings)) as c:
+        yield c
+
+
+def _items(client, **params) -> list[dict]:
+    r = client.get("/api/viz/bottlenecks", params=params)
+    assert r.status_code == 200
+    return r.json()["bottlenecks"]
+
+
+def _strips(client, begin=0, end=RUN, **params) -> dict:
+    r = client.get(
+        "/api/viz/bottlenecks/strips", params={"begin": begin, "end": end, "buckets": 10, **params}
+    )
+    assert r.status_code == 200
+    return r.json()
+
+
+def test_items_are_ranked_and_name_the_processes_that_wait(run, client):
+    _table(run, _row(7, 2), _row(3, 1))
+    items = _items(client)
     assert [(b["id"], b["rank"]) for b in items] == [(3, 1), (7, 2)]
-    assert items[0]["windows"] == [
-        {"begin": 100, "end": 200, "lost": 0.3},
-        {"begin": 200, "end": 300, "lost": 0.9},
-    ]
-    # No row for a process in a window means it lost nothing there.
-    assert items[0]["processes"] == [
-        {"host": "n1", "pid": 1, "lost": [0.0, 0.8]},
-        {"host": "n1", "pid": 2, "lost": [0.4, 0.0]},
-    ]
-    assert items[0]["worst"] == [{"begin": 200, "end": 300, "lost": 0.9}]
-    assert items[1]["processes"] == []
+    who = sorted((p["host"], p["pid"]) for p in items[0]["processes"])
+    assert who == [("n1", 1), ("n1", 2)]
+
+
+def test_one_waiting_process_holds_up_the_run_and_overlaps_count_once(run, client):
+    _table(run)
+    got = _strips(client, picked=1)
+    assert (got["first"], got["bucket_us"]) == (0, 100)
+    assert got["runs"] == [{"id": 1, "lost": [0, 1, 0, 0, 1, 1, 1, 0, 0, 0]}]
+    assert {p["pid"]: p["lost"] for p in got["processes"]} == {
+        1: [0, 1, 0, 0, 0, 1, 1, 0, 0, 0],
+        2: [0, 0, 0, 0, 1, 1, 0, 0, 0, 0],
+    }
+    assert {p["host"] for p in got["processes"]} == {"n1"}
+
+
+def test_a_mean_is_over_all_processes_also_those_that_never_wait(run, client):
+    _table(run, _row(combine="mean", processes=4))
+    for params in ({}, {"picked": 1}):
+        assert _strips(client, **params)["runs"][0]["lost"] == [
+            *(0, 0.25, 0, 0, 0.25, 0.5, 0.25, 0, 0, 0)
+        ]
+
+
+def test_zooming_in_measures_again_and_cuts_the_outer_buckets(run, client):
+    _table(run)
+    # From inside one wait to shortly after it: 650..700 of 650..730 is lost.
+    got = _strips(client, 650, 730, picked=1)
+    assert got["bucket_us"] == 8
+    start = [max(got["first"] + i * 8, 650) for i in range(len(got["runs"][0]["lost"]))]
+    lost = dict(zip(start, got["runs"][0]["lost"]))
+    assert start[0] == 650 and start[-1] < 730
+    # A bucket that is cut to the window is still fully lost.
+    assert lost[650] == 1
+    assert all(v == 1 for at, v in lost.items() if at + 8 <= 700)
+    assert all(v == 0 for at, v in lost.items() if at >= 700)
+    assert _strips(client, 710, 730, picked=1)["processes"] == []
+
+
+def test_only_the_picked_one_sends_its_processes(run, client):
+    _table(run, _row(1, 1), _row(2, 2, filter='name == "app"'))
+    got = _strips(client, picked=2)
+    assert [r["id"] for r in got["runs"]] == [1, 2]
+    assert [p["lost"] for p in got["processes"]] == [[1] * 10] * 2
+    assert _strips(client)["processes"] == []
+
+
+def test_a_window_without_length_is_refused(run, client):
+    _table(run)
+    r = client.get("/api/viz/bottlenecks/strips", params={"begin": 5, "end": 5})
+    assert r.status_code == 400
+
+
+def test_the_windows_of_a_steady_problem_span_two_steps(run, client):
+    late = {"start_us": START + 50}  # so that waits do not start with a window
+    _table(run, _row(1, 1, **late), _row(2, 2, pattern="steady", **late))
+    bursts, steady = _items(client)
+    # 1/100 of the run finds each wait almost to the microsecond.
+    assert [round(m["begin"], -1) for m in bursts["worst"]] == [100, 400]
+    # Each process waits twice at most, so two steps are the longest allowed
+    # window, a tenth of the run, and single waits only fill half of one.
+    assert [(m["begin"], m["end"]) for m in steady["worst"]] == [(430, 715)]
 
 
 def _windows(*lost: float) -> list[Window]:
@@ -117,50 +176,65 @@ def test_worst_moments_are_at_most_five_and_never_lossless():
     assert worst_moments(_windows(0, 0)) == []
 
 
-def test_the_run_folder_is_left_as_it_was(run, tmp_path):
-    _tables(run)
-    assert _get(run, tmp_path / "idx")
-    assert sorted(os.listdir(run)) == [".dftracer", "t.pfw.gz"]
-    assert sorted(os.listdir(run / ".dftracer")) == ["bottlenecks.pfw.gz", "regions.pfw.gz"]
+def test_the_run_folder_is_left_as_it_was(run, client):
+    _table(run)
+    assert _items(client) and _strips(client)["runs"]
+    assert sorted(os.listdir(run)) == [".dftracer", "p1.pfw.gz", "p2.pfw.gz"]
+    assert os.listdir(run / ".dftracer") == ["bottlenecks.pfw.gz"]
 
 
-def test_a_rewritten_table_is_read_again(run, tmp_path):
-    _tables(run)
-    assert len(_get(run, tmp_path / "idx")) == 2
-    _tables(run, bottlenecks=[_bottleneck(3, 1)])
-    assert [b["id"] for b in _get(run, tmp_path / "idx")] == [3]
+def test_a_rewritten_table_is_read_again(run, client):
+    _table(run, _row(1, 1), _row(2, 2))
+    assert len(_items(client)) == 2
+    _table(run, _row(3, 1))
+    assert [b["id"] for b in _items(client)] == [3]
 
 
-def test_no_tables_is_an_empty_list(run, tmp_path, caplog):
+def test_no_table_is_an_empty_list(client, caplog):
     caplog.set_level(logging.INFO)
-    assert _get(run, tmp_path / "idx") == []
-    assert "no bottleneck tables in" in caplog.text
-
-
-def _drop(row: dict, key: str) -> dict:
-    return {k: v for k, v in row.items() if k != key}
+    assert _items(client) == []
+    assert _strips(client, picked=1)["runs"] == []
+    assert "no bottleneck table at" in caplog.text
 
 
 @pytest.mark.parametrize(
-    "broken", ["garbage", "no regions", "column", "region column", "null", "no whole-run rows"]
+    "bad",
+    [
+        {"share": None},
+        {"pattern": "sometimes"},
+        {"combine": "max"},
+        {"filter": "name === 1"},
+        {"filter": ""},
+        {"processes": 0},
+        {"end_us": START},
+        {"id": 1},
+    ],
+    ids=str,
 )
-def test_an_unusable_table_is_logged_and_ignored(run, tmp_path, caplog, broken):
-    _tables(run)
-    folder = run / ".dftracer"
+def test_a_bad_row_hides_only_itself(run, client, caplog, bad):
+    _table(run, _row(1, 1), {**_row(2, 2), **bad}, _row(3, 3))
+    assert [b["id"] for b in _items(client)] == [1, 3]
+    assert [r["id"] for r in _strips(client)["runs"]] == [1, 3]
+    assert "leaving out row 1 of" in caplog.text
+
+
+def test_a_filter_that_matches_nothing_is_logged_and_shows_no_loss(run, client, caplog):
+    _table(run, _row(filter='name == "gone"'))
+    (item,) = _items(client)
+    assert (item["processes"], item["worst"]) == ([], [])
+    assert _strips(client, picked=1)["runs"][0]["lost"] == [0] * 10
+    assert "no event of the trace matches" in caplog.text
+
+
+@pytest.mark.parametrize("broken", ["garbage", "column"])
+def test_an_unusable_table_is_logged_and_ignored(run, client, caplog, broken):
     if broken == "garbage":
-        (folder / "regions.pfw.gz").write_bytes(b"not a gzip file")
-    elif broken == "no regions":
-        (folder / "regions.pfw.gz").unlink()
-    elif broken == "column":
-        _tables(run, bottlenecks=[_drop(_bottleneck(3, 1), "why")])
-    elif broken == "region column":
-        _tables(run, regions=[_drop(_region(3, 0, 10), "pid")])
-    elif broken == "no whole-run rows":
-        _tables(run, regions=[_region(3, 0, 10, pid=1), _region(7, 0, 10)])
+        _table(run)
+        (run / ".dftracer" / "bottlenecks.pfw.gz").write_bytes(b"not a gzip file")
     else:
-        _tables(run, bottlenecks=[_bottleneck(3, 1), {**_bottleneck(7, 2), "share": None}])
-    assert _get(run, tmp_path / "idx") == []
-    assert "cannot use the bottleneck tables" in caplog.text
+        _table(run, {k: v for k, v in _row().items() if k != "why"})
+    assert _items(client) == []
+    assert "cannot use the bottleneck table" in caplog.text or "leaving out row 0" in caplog.text
 
 
 def test_a_watched_run_has_its_own_and_a_union_of_runs_has_none(tmp_path):
@@ -168,15 +242,10 @@ def test_a_watched_run_has_its_own_and_a_union_of_runs_has_none(tmp_path):
     for i, name in enumerate(("a", "b", "c")):
         (root / name / "raw").mkdir(parents=True)
         write_trace(root / name / "raw", posix(5, start=START + i * 10_000))
-    _tables(root / "a")
+    _table(root / "a", _row(3, 1, filter='name == "read"'), _row(7, 2, filter='name == "read"'))
     settings = Settings(watch_root=str(root), index_dir=str(tmp_path / "idx"))
     with TestClient(create_app(settings)) as c:
-
-        def ids(**params):
-            return [
-                b["id"] for b in c.get("/api/viz/bottlenecks", params=params).json()["bottlenecks"]
-            ]
-
-        assert ids(run="a") == [3, 7]
-        assert ids(run="b") == []
-        assert ids() == []  # the shares are of one run, not of all three
+        assert [b["id"] for b in _items(c, run="a")] == [3, 7]
+        assert [r["id"] for r in _strips(c, run="a")["runs"]] == [3, 7]
+        assert _items(c, run="b") == []
+        assert _items(c) == []  # the shares are of one run, not of all three

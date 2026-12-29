@@ -158,8 +158,7 @@ async function pinkColumns(page: Page): Promise<{ strip: string; lane: string }>
       r.classList.contains("on"),
     );
     const gutter = main.clientWidth - strip.clientWidth;
-    // ruler 46, host row 18 + gap 6, then the first process: near its top edge,
-    // above the text a wide cell carries.
+    // ruler 46, host row 18 + gap 6, then the first process
     return { strip: read(strip, 0, row * 22 + 4), lane: read(main, gutter, 46 + 24 + 3) };
   });
 }
@@ -174,17 +173,22 @@ test("bottlenecks: pick one, zoom to its worst moment, and clear", async ({ page
   const items = page.locator(".bn-main");
   const rows = page.locator(".bn-row");
   const moments = page.locator(".bn-moment");
-  await expect(items).toHaveCount(2);
+  // Eight rows in the table, one of them with a pattern nobody knows.
+  await expect(items).toHaveCount(7);
+  await expect(page.locator(".bn-panel")).not.toContainText("Not understood");
   await expect(items.first()).toContainText("62% of the run");
   await expect(items.first()).toContainText("Steady, all through the run");
   await expect(rows.first()).toHaveAttribute("aria-pressed", "true");
   await expect(items.nth(1)).toHaveAttribute("aria-pressed", "false");
 
   // The strip and the lane share one axis, before and after every zoom and pan.
+  // An edge pixel is only partly lost, and may look pink on one background only.
   const count = (s: string) => s.split("#").length - 1;
+  const edges = (s: string) => [...s].flatMap((c, i) => (c === (s[i - 1] ?? ".") ? [] : [i]));
   const aligned = async () => {
     const { strip, lane } = await pinkColumns(page);
-    return count(strip) > 5 && strip === lane;
+    const [a, b] = [edges(strip), edges(lane)];
+    return count(strip) > 5 && a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) <= 1);
   };
   await expect.poll(aligned).toBe(true);
 
@@ -197,6 +201,8 @@ test("bottlenecks: pick one, zoom to its worst moment, and clear", async ({ page
   await expect(moments.first()).toContainText("100% lost");
   await expect.poll(aligned).toBe(true);
   const full = count((await pinkColumns(page)).strip);
+  // A fresh page measures at another width, which can move the two edges a pixel.
+  const isFull = async () => Math.abs(count((await pinkColumns(page)).strip) - full) <= 2;
 
   await moments.nth(1).click();
   await expect(moments.nth(1)).toHaveClass(/on/);
@@ -210,10 +216,21 @@ test("bottlenecks: pick one, zoom to its worst moment, and clear", async ({ page
   await page.mouse.up();
   await expect.poll(aligned).toBe(true);
 
+  // Zoomed in, one wait is one block with an edge: no window is wider than it.
+  expect(edges((await pinkColumns(page)).strip)).toHaveLength(2);
+
   // Hovering names every bottleneck at that time.
   await page.mouse.move(middle, plot.y + 8);
   await expect(page.locator(".bn-tip")).toContainText("Reads wait");
   await expect(page.locator(".bn-tip")).toContainText("Checkpoints stall");
+  await expect(page.locator(".bn-tip")).toContainText("100% lost");
+
+  // The strip shows five, and the rest on demand.
+  await expect(rows).toHaveCount(5);
+  await page.getByRole("button", { name: "2 more" }).click();
+  await expect(rows).toHaveCount(7);
+  await page.getByRole("button", { name: "Show fewer" }).click();
+  await expect(rows).toHaveCount(5);
 
   // Esc clears; the lanes and both rows go quiet.
   await page.keyboard.press("Escape");
@@ -226,11 +243,11 @@ test("bottlenecks: pick one, zoom to its worst moment, and clear", async ({ page
   await expect(page).toHaveURL(/view=timeline/);
   await expect(items.nth(1)).toHaveAttribute("aria-pressed", "true");
   // Not moved since the zoom, so clearing goes back to where the reader was.
-  await expect.poll(async () => count((await pinkColumns(page)).strip)).toBe(full);
+  await expect.poll(isFull).toBe(true);
   await moments.first().click();
-  await expect.poll(async () => count((await pinkColumns(page)).strip)).not.toBe(full);
+  await expect.poll(isFull).toBe(false);
   await items.nth(1).click();
-  await expect.poll(async () => count((await pinkColumns(page)).strip)).toBe(full);
+  await expect.poll(isFull).toBe(true);
   await page.goto(`/?run=${diagnosed}&view=overview&bottleneck=2`);
   await expect(items.nth(1)).toHaveAttribute("aria-pressed", "true");
   await expect(items.nth(1)).toBeHidden();

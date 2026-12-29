@@ -1534,6 +1534,7 @@ export default function App() {
       onRangeChange: (b, e) => {
         ensureData(b, e);
         setTlView({ begin: b, end: e });
+        bottlenecks.loadStrips();
       },
       onFrame: () => setFrameTick((t) => (t + 1) & 0xffff),
       onNodeStripClick: cycleNodeStrip,
@@ -2844,6 +2845,7 @@ export default function App() {
                     items={bottlenecks.list()}
                     picked={bottlenecks.picked()}
                     onPick={bottlenecks.pick}
+                    strips={bottlenecks.strips()}
                     gutter={GUTTER}
                     origin={plotOrigin()}
                     tick={frameTick}

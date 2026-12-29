@@ -118,6 +118,12 @@
   margin: 0 13px;
 }
 
+.bn-item .bn-note {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .bn-panel .bn-moment {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
@@ -216,8 +222,15 @@
   color: var(--bn-ink);
 }
 
-.bn-more {
+.bn-strip .bn-more {
+  display: block;
+  width: 100%;
   padding: 0 12px 0 36px;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+  cursor: pointer;
   color: var(--muted);
   font-size: 11px;
   line-height: 18px;

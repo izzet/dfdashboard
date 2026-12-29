@@ -9,7 +9,7 @@ import {
   formatTime,
   niceStep,
 } from "./format";
-import { drawHeat, type HeatCell } from "./heat";
+import { drawHeat, heatAt, type Heat } from "./heat";
 import { buildTimeAxis, type TimeAxis } from "./timeaxis";
 import { vizTheme, type ThemeMode, type VizTheme } from "./theme";
 
@@ -241,9 +241,10 @@ export class Timeline {
 
   private gaps: Gap[] = [];
   private runs: RunBand[] = [];
-  // Bottleneck id -> process -> how much it lost per time window.
-  private bottlenecks = new Map<number, Map<string, HeatCell[]>>();
-  private bnFocus: Map<string, HeatCell[]> | null = null;
+  // Bottleneck id -> the processes that ever wait, as host/pid.
+  private bottlenecks = new Map<number, Set<string>>();
+  private bnFocus: number | null = null;
+  private bnHeat: { id: number; byProc: Map<string, Heat> } | null = null;
   private bnReveal = false; // scroll to the focused lanes once they exist
   private showGaps = false;
   private hoveredGap: Gap | null = null;
@@ -575,32 +576,44 @@ export class Timeline {
   }
 
   setBottlenecks(items: Bottleneck[]): void {
-    this.bottlenecks = new Map();
     this.bnFocus = null;
-    for (const b of items) {
-      const byProc = new Map<string, HeatCell[]>();
-      for (const p of b.processes) {
-        const cells = b.windows.map((w, i) => ({ begin: w.begin, end: w.end, lost: p.lost[i] }));
-        byProc.set(`${p.host}/${p.pid}`, cells);
-        byProc.set(`unknown/${p.pid}`, cells); // until the process tree names hosts
-      }
-      this.bottlenecks.set(b.id, byProc);
-    }
+    this.bnHeat = null;
+    // A process has no host until the process tree names it.
+    const keys = (b: Bottleneck) =>
+      b.processes.flatMap((p) => [`${p.host}/${p.pid}`, `unknown/${p.pid}`]);
+    this.bottlenecks = new Map(items.map((b) => [b.id, new Set(keys(b))]));
     this.layoutLanes();
   }
 
   // Show how much each process lost to one bottleneck, null for none.
   focusBottleneck(id: number | null): void {
-    this.bnFocus = (id !== null && this.bottlenecks.get(id)) || null;
+    this.bnFocus = id !== null && this.bottlenecks.has(id) ? id : null;
     this.bnReveal = this.bnFocus !== null;
     this.revealBottleneck();
     this.invalidate();
   }
 
+  // The loss of each process of one bottleneck, in the window that was loaded.
+  setBottleneckHeat(id: number | null, lanes: { host: string; pid: number; heat: Heat }[]): void {
+    const byProc = new Map<string, Heat>();
+    for (const l of lanes) {
+      byProc.set(`${l.host}/${l.pid}`, l.heat);
+      byProc.set(`unknown/${l.pid}`, l.heat);
+    }
+    this.bnHeat = id === null ? null : { id, byProc };
+    this.invalidate();
+  }
+
+  private isAffected(lane: Lane): boolean {
+    if (!lane.heatRow || this.bnFocus === null) return false;
+    return this.bottlenecks.get(this.bnFocus)?.has(`${lane.host}/${lane.pid}`) ?? false;
+  }
+
   private revealBottleneck(): void {
-    if (!this.bnReveal || !this.bnFocus || this.lanes.length === 0) return;
+    // Before the first layout everything looks out of sight.
+    if (!this.bnReveal || this.lanes.length === 0 || this.cssH <= RULER_H + ROW_H) return;
     this.bnReveal = false;
-    const hit = this.lanes.filter((l) => this.heatOf(l));
+    const hit = this.lanes.filter((l) => this.isAffected(l));
     const shown = hit.some(
       (l) => l.y >= this.scrollY && l.y < this.scrollY + this.cssH - RULER_H - ROW_H,
     );
@@ -610,31 +623,27 @@ export class Timeline {
     }
   }
 
-  private heatOf(lane: Lane): HeatCell[] | undefined {
-    return lane.heatRow ? this.bnFocus?.get(`${lane.host}/${lane.pid}`) : undefined;
+  private heatOf(lane: Lane): Heat | undefined {
+    if (!lane.heatRow || !this.bnHeat || this.bnHeat.id !== this.bnFocus) return undefined;
+    return this.bnHeat.byProc.get(`${lane.host}/${lane.pid}`);
   }
 
   private renderBottleneckHeat(ctx: CanvasRenderingContext2D): void {
-    if (!this.bnFocus) return;
+    if (this.bnFocus === null) return;
     ctx.save();
     ctx.beginPath();
     ctx.rect(GUTTER, RULER_H, this.cssW - GUTTER, this.cssH - RULER_H);
     ctx.clip();
     for (const lane of this.lanes) {
-      const cells = this.heatOf(lane);
+      const heat = this.heatOf(lane);
       const y = RULER_H - this.scrollY + lane.y;
-      if (!cells || y + ROW_H < RULER_H || y > this.cssH) continue;
+      if (!heat || y + ROW_H < RULER_H || y > this.cssH) continue;
       drawHeat(
         ctx,
-        cells,
+        heat,
         (t) => this.xOf(t - this.timeOrigin),
         { minX: GUTTER, maxX: this.cssW, y: y + 2, h: ROW_H - 4 },
-        {
-          rgb: this.th.bottleneck,
-          onWeak: this.th.groupText,
-          onStrong: this.th.bottleneckInk,
-          gap: this.th.panelBg,
-        },
+        this.th.bottleneck,
       );
     }
     ctx.restore();
@@ -642,16 +651,14 @@ export class Timeline {
 
   // What the process strip under the cursor says, or null.
   private heatTextAt(x: number, y: number): string | null {
-    if (!this.bnFocus || x < GUTTER || y < RULER_H) return null;
+    if (x < GUTTER || y < RULER_H) return null;
     const row = y - RULER_H + this.scrollY;
     const lane = this.lanes.find((l) => l.heatRow && row >= l.y && row < l.y + ROW_H);
-    const cells = lane && this.heatOf(lane);
-    if (!cells) return null;
-    const t = this.toReal(this.timeOf(x)) + this.timeOrigin;
-    const cell = cells.find((c) => t >= c.begin && t < c.end);
-    const from = cell && formatTime(cell.begin - this.timeOrigin);
-    const over = cell ? ` from ${from} to ${formatTime(cell.end - this.timeOrigin)}` : " here";
-    return `${lane.label} lost ${Math.round((cell?.lost ?? 0) * 100)}%${over}`;
+    const heat = lane && this.heatOf(lane);
+    const lost = heat && heatAt(heat, this.toReal(this.timeOf(x)) + this.timeOrigin);
+    if (lost === undefined || lost === null) return null;
+    const over = formatTime(heat!.bucketUs);
+    return `${lane!.label} waits for ${Math.round(lost * 100)}% of the ${over} under the cursor`;
   }
 
   // Zoom to a real-time range (timelapse-aware). focusRange works in display
@@ -950,7 +957,7 @@ export class Timeline {
     this.hostPids = hostPids;
 
     // Any bottleneck counts, so rows do not jump when another one is picked.
-    const heatRows = new Set([...this.bottlenecks.values()].flatMap((m) => [...m.keys()]));
+    const heatRows = new Set([...this.bottlenecks.values()].flatMap((keys) => [...keys]));
 
     const lanes: Lane[] = [];
     const targetOf = new Map<string, number>(); // pid/tid -> lane index
@@ -1519,6 +1526,11 @@ export class Timeline {
     return Math.max(1, Math.round((parentW || window.innerWidth) * dpr));
   }
 
+  // The part of viewportWidth() that shows time.
+  plotPixels(): number {
+    return Math.max(1, this.viewportWidth() - Math.round(GUTTER * this.dpr));
+  }
+
   resize(): void {
     const parent = this.canvas.parentElement;
     const w = parent ? parent.clientWidth : this.canvas.clientWidth;
@@ -1531,6 +1543,7 @@ export class Timeline {
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
     this.clampScroll();
+    this.revealBottleneck();
     this.resizeMini();
     this.resizeCounters();
     this.invalidate();
