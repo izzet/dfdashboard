@@ -115,12 +115,19 @@ def _run_folders(trace: TraceData) -> list[str]:
     for path in trace.paths:
         folder = path if os.path.isdir(path) else os.path.dirname(path)
         # A run keeps its table above the raw/ or compact/ folder of its files.
-        if os.path.basename(folder) in _FORMAT_DIRS and not os.path.isdir(
-            os.path.join(folder, os.path.dirname(TABLE))
-        ):
-            folder = os.path.dirname(folder)
+        # When only that folder was diagnosed, the table is inside: the newest counts.
+        if os.path.basename(folder) in _FORMAT_DIRS:
+            folder = max(os.path.dirname(folder), folder, key=_written)
         out[folder] = None
     return list(out)
+
+
+def _written(folder: str) -> int:
+    """When the table of a folder was written, or 0 when it has none."""
+    try:
+        return os.stat(os.path.join(folder, TABLE)).st_mtime_ns
+    except OSError:
+        return 0
 
 
 def _table_rows(index_dir: str, path: str) -> list[dict[str, Any]]:

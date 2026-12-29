@@ -237,6 +237,20 @@ def test_an_unusable_table_is_logged_and_ignored(run, client, caplog, broken):
     assert "cannot use the bottleneck table" in caplog.text or "leaving out row 0" in caplog.text
 
 
+def test_the_table_is_above_the_raw_folder_or_inside_it(tmp_path):
+    raw = tmp_path / "run" / "raw"
+    # utils may keep an index here, so the folder alone does not mean a table.
+    (raw / ".dftracer").mkdir(parents=True)
+    write_trace(raw, [_wait(1, 0, RUN)])
+    settings = Settings(trace_paths=[str(raw)], index_dir=str(tmp_path / "idx"))
+    with TestClient(create_app(settings)) as c:
+        assert _items(c) == []
+        for at, (folder, title) in enumerate([(raw.parent, "above"), (raw, "inside")], 1):
+            _table(folder, _row(title=title))
+            os.utime(folder / ".dftracer" / "bottlenecks.pfw.gz", (at, at))
+            assert [b["title"] for b in _items(c)] == [title]
+
+
 def test_a_watched_run_has_its_own_and_a_union_of_runs_has_none(tmp_path):
     root = tmp_path / "root"
     for i, name in enumerate(("a", "b", "c")):
